@@ -1101,19 +1101,19 @@ async def watcher_loop():
 
                     one_r = (t_tp - entry_p) / 2.0 if t_tp > entry_p else abs(entry_p - t_sl)
                     if one_r > 0:
-                        # STEP 1: BREAK-EVEN ACTIVATION AT +1.0R (Fib 0.292)
-                        # Eliminates full loss: moves SL to Entry + 0.20R (covers Binance fees)
-                        if highest >= (entry_p + one_r) and t_sl < (entry_p + 0.20 * one_r):
-                            be_sl = round(entry_p + (0.20 * one_r), 8)
+                        # STEP 1: BREAK-EVEN PROTECTION AT +1.5R (Fib 0.365)
+                        # Prevents micro-choking at +1.0R: gives trade 1.2R breathing room above entry
+                        if highest >= (entry_p + 1.5 * one_r) and t_sl < (entry_p + 0.30 * one_r):
+                            be_sl = round(entry_p + (0.30 * one_r), 8)
                             updates["sl"] = be_sl
                             updates["trail_active"] = True
                             t_sl = be_sl
                             logger.info(
-                                f"🛡️ [BREAK-EVEN ACTIVE] {symbol} | High {highest:.6g} >= +1R ({entry_p + one_r:.6g}) | "
-                                f"SL moved to Break-Even: {be_sl:.6g}"
+                                f"🛡️ [BREAK-EVEN ACTIVE] {symbol} | High {highest:.6g} >= +1.5R ({entry_p + 1.5 * one_r:.6g}) | "
+                                f"SL moved to Safe Break-Even (+0.30R): {be_sl:.6g}"
                             )
 
-                        # STEP 2: BANK 50% PROFIT AT +2.0R (Fib 0.438) via Limit/Market
+                        # STEP 2: BANK 50% PROFIT AT +2.0R (Fib 0.438 Target) via Limit/Market
                         if highest >= t_tp and not t.get("half_banked"):
                             updates["half_banked"] = True
                             logger.info(
@@ -1121,10 +1121,10 @@ async def watcher_loop():
                             )
                             await execute_sell(t['id'], 50.0, "half_bank_0438")
 
-                        # STEP 3: TRAIL REMAINING 50% RUNNER WITH 0.75R BUFFER
+                        # STEP 3: TRAIL REMAINING 50% RUNNER WITH 1.0R BUFFER & +1.2R PROFIT FLOOR
                         if highest >= t_tp:
-                            trail_floor = entry_p + (1.0 * one_r)
-                            trail_level = highest - (0.75 * one_r)
+                            trail_floor = entry_p + (1.20 * one_r)
+                            trail_level = highest - (1.0 * one_r)
                             new_sl = round(max(t_sl, trail_floor, trail_level), 8)
                             updates["trail_active"] = True
                             updates["trail_sl"] = new_sl
@@ -1132,7 +1132,7 @@ async def watcher_loop():
                                 updates["sl"] = new_sl
                                 logger.info(
                                     f"📈 [TRAIL SL RATCHET] {symbol} | High {highest:.6g} >= 0.438 ({t_tp:.6g}) | "
-                                    f"SL locked/trailed: {t_sl:.6g} -> {new_sl:.6g}"
+                                    f"SL locked/trailed (+1.2R Floor): {t_sl:.6g} -> {new_sl:.6g}"
                                 )
 
                     await db.update_trade(t['id'], updates)
@@ -1362,10 +1362,11 @@ async def strategy_loop():
                 # [TRI-BUCKET UNIVERSE SCANNER: GAINERS + LOSERS + VOLUME SPIKES]
                 now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
                 valid_tickers = []
+                MEGA_CAPS = {'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'}
                 for sym, t in tickers.items():
                     stablecoins = ['USDC', 'TUSD', 'FDUSD', 'USD1', 'EUR', 'XUSD', 'RLUSD', 'USDE', 'BUSD', 'PAXG']
                     is_stablecoin = any(s in sym for s in stablecoins)
-                    if sym.endswith('/USDT') and 'UP/' not in sym and 'DOWN/' not in sym and not is_stablecoin:
+                    if sym.endswith('/USDT') and 'UP/' not in sym and 'DOWN/' not in sym and not is_stablecoin and sym not in MEGA_CAPS:
                         try:
                             mkt = ex_live.markets.get(sym)
                             if not mkt or not mkt.get('active') or not mkt.get('spot'):
@@ -1382,15 +1383,15 @@ async def strategy_loop():
                         except:
                             pass
                 
-                # Bucket 1: Top 15 Gainers (Breakout Continuation)
+                # Bucket 1: Top 15 Gainers (Breakout Continuation on High-Beta Altcoins)
                 by_gain = sorted(valid_tickers, key=lambda x: x[2], reverse=True)
                 bucket_gainers = [x[0] for x in by_gain[:15]]
 
-                # Bucket 2: Top 15 Losers (Capitulation & 4H/1D Discount Pullbacks)
-                by_loss = sorted(valid_tickers, key=lambda x: x[2])
+                # Bucket 2: Top 15 Pullback Dips (Healthy Pullbacks: -2.5% to -15%, No Death Spirals)
+                by_loss = [x for x in sorted(valid_tickers, key=lambda x: x[2]) if -15.0 <= x[2] <= -2.5]
                 bucket_losers = [x[0] for x in by_loss[:15]]
 
-                # Bucket 3: Top 10 Volume Velocity Spikes (Automating "Random Research")
+                # Bucket 3: Top 10 High Volume Turnovers (Altcoins with surging liquidity)
                 by_vol = sorted(valid_tickers, key=lambda x: x[1], reverse=True)
                 bucket_vol = [x[0] for x in by_vol[:10]]
 

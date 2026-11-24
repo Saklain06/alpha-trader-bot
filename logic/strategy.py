@@ -244,6 +244,11 @@ class StrategyManager:
             StrategyManager.consumed_fib_swings.add(swing_key)
             return False, {"reason": "Invalidated: Price already below 0.146 before current candle"}
 
+        # Strict Invalidation: If current forming candle has dropped below Fib 0 Base SL, setup is dead
+        if live_low <= fib_0 or live_price <= fib_0:
+            StrategyManager.consumed_fib_swings.add(swing_key)
+            return False, {"reason": f"Invalidated: Price ({live_price:.4g}) or low ({live_low:.4g}) broke below Fib 0 SL ({fib_0:.4g})"}
+
         dist_to_0146_pct = ((live_price - fib_0146) / fib_0146) * 100.0 if fib_0146 > 0 else 99.0
 
         # Buyer Rejection Confirmation:
@@ -255,7 +260,7 @@ class StrategyManager:
         rejection_confirmed = is_green or has_wick_rejection
 
         # Trigger entry when live price reaches 0.146 zone AND buyers reject lower prices
-        if live_low <= (fib_0146 * 1.0025) and live_price > (fib_0 * 1.001) and live_price <= (fib_0146 * 1.008):
+        if live_low <= (fib_0146 * 1.0025) and live_low > fib_0 and live_price > (fib_0 * 1.002) and live_price <= (fib_0146 * 1.008):
             if not rejection_confirmed:
                 return False, {
                     "reason": f"At 0.146 ({live_price:.4g}): Waiting for buyer rejection confirmation (green close or absorption wick)",
