@@ -164,7 +164,7 @@ class Database:
         for k, v in updates.items():
             set_clauses.append(f"{k} = ?")
              # Convert booleans to int for SQLite
-            if k == 'trail_active':
+            if k in ('trail_active', 'is_partial'):
                 v = 1 if v else 0
             values.append(v)
         

@@ -215,6 +215,13 @@ class StrategyManager:
         fib_0438 = swing_low + 0.438 * impulse_range
         fib_1 = swing_high
 
+        # Hard cap on stop-loss width to prevent parabolic pump-and-dump blowups
+        sl_dist_pct = ((fib_0146 - fib_0) / fib_0146) * 100.0 if fib_0146 > 0 else 99.0
+        if sl_dist_pct > 4.0:
+            return False, {
+                "reason": f"SL distance ({sl_dist_pct:.2f}%) > 4.0% max cap (parabolic impulse +{impulse_pct:.1f}%)"
+            }
+
         swing_key = (symbol, int(timestamps[low_idx]), int(timestamps[high_idx]))
         if swing_key in StrategyManager.consumed_fib_swings:
             return False, {"reason": "Fib 0.146 level already tested on this impulse leg"}

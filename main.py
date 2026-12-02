@@ -731,10 +731,16 @@ async def execute_buy(symbol, sl_pct, tp_pct, strategy, sl_absolute=None, tp_abs
         sl_dist_usd = price - sl
         sl_pct_calc = (sl_dist_usd / price) * 100
     elif sl_pct is not None:
-        sl_dist_usd = price * (sl_pct / 100)
+        sl_pct_calc = float(sl_pct)
+        sl_dist_usd = price * (sl_pct_calc / 100)
         sl = price - sl_dist_usd
     else:
         logger.error(f"[BUY FAIL] {symbol}: No SL provided (Absolute or %).")
+        return
+
+    # [RISK GUARD] Reject wide-SL parabolic setups (> 4.0% SL)
+    if sl_pct_calc > 4.0:
+        logger.info(f"🚫 [BUY SKIP] {symbol}: SL distance {sl_pct_calc:.2f}% > 4.0% max cap")
         return
     
     # [2-SLOT DYNAMIC SIZING: $400 Base, Drawdown-Safe < $800, +30% Step-Up >= $1,040]
@@ -754,6 +760,17 @@ async def execute_buy(symbol, sl_pct, tp_pct, strategy, sl_absolute=None, tp_abs
     if market_trend_label == "Defensive Crash Mode":
         usd = round(usd * 0.5, 2)
         logger.info(f"🛡️ [DEFENSIVE SIZING] Market is in Crash Mode -> Halved Slot Size: ${usd:.2f}")
+
+    # [RISK GUARD] Hard-cap dollar risk per trade to 1.5% of equity (min $8 floor for small accounts)
+    if sl_pct_calc > 0:
+        max_risk_usd = max(8.0, equity * 0.015)
+        risk_capped_usd = round(max_risk_usd / (sl_pct_calc / 100.0), 2)
+        if usd > risk_capped_usd:
+            logger.info(
+                f"🛡️ [RISK CAP SIZING] {symbol}: SL={sl_pct_calc:.2f}% | Max Risk=${max_risk_usd:.2f} -> "
+                f"Capped size ${usd:.2f} -> ${risk_capped_usd:.2f}"
+            )
+            usd = risk_capped_usd
 
     logger.info(
         f"⚖️ [2-SLOT SIZING] {symbol} | Equity: ${equity:.2f} | Free: ${free:.2f} | "
@@ -1101,41 +1118,38 @@ async def watcher_loop():
 
                     one_r = (t_tp - entry_p) / 2.0 if t_tp > entry_p else abs(entry_p - t_sl)
                     if one_r > 0:
-                        # STEP 1: BREAK-EVEN PROTECTION AT +1.5R (Fib 0.365)
-                        # Prevents micro-choking at +1.0R: gives trade 1.2R breathing room above entry
-                        if highest >= (entry_p + 1.5 * one_r) and t_sl < (entry_p + 0.30 * one_r):
-                            be_sl = round(entry_p + (0.30 * one_r), 8)
-                            updates["sl"] = be_sl
-                            updates["trail_active"] = True
-                            t_sl = be_sl
-                            logger.info(
-                                f"🛡️ [BREAK-EVEN ACTIVE] {symbol} | High {highest:.6g} >= +1.5R ({entry_p + 1.5 * one_r:.6g}) | "
-                                f"SL moved to Safe Break-Even (+0.30R): {be_sl:.6g}"
-                            )
-
-                        # STEP 2: BANK 50% PROFIT AT +2.0R (Fib 0.438 Target) via Limit/Market
-                        if highest >= t_tp and not t.get("half_banked"):
-                            updates["half_banked"] = True
-                            logger.info(
-                                f"💰 [BANK 50% PROFIT] {symbol} @ {price:.6g} >= 0.438 Target ({t_tp:.6g}). Selling 50%!"
-                            )
-                            await execute_sell(t['id'], 50.0, "half_bank_0438")
-
-                        # STEP 3: TRAIL REMAINING 50% RUNNER WITH 1.0R BUFFER & +1.2R PROFIT FLOOR
+                        # STRATEGY 2 PURE TRAILING (Matches Pine Script — NO premature BE choke before +2R)
+                        # Once Target 1 (+2.0R / Fib 0.438) is hit:
+                        #   1. Lock SL floor at +1.50R and trail 0.75R behind highest price
+                        #   2. Persist updates FIRST (using valid DB column `is_partial`), then bank 50% once
+                        should_bank_half = False
                         if highest >= t_tp:
-                            trail_floor = entry_p + (1.20 * one_r)
-                            trail_level = highest - (1.0 * one_r)
+                            trail_floor = entry_p + (1.50 * one_r)
+                            trail_level = highest - (0.75 * one_r)
                             new_sl = round(max(t_sl, trail_floor, trail_level), 8)
                             updates["trail_active"] = True
                             updates["trail_sl"] = new_sl
                             if new_sl > t_sl:
                                 updates["sl"] = new_sl
+                                t_sl = new_sl
                                 logger.info(
                                     f"📈 [TRAIL SL RATCHET] {symbol} | High {highest:.6g} >= 0.438 ({t_tp:.6g}) | "
-                                    f"SL locked/trailed (+1.2R Floor): {t_sl:.6g} -> {new_sl:.6g}"
+                                    f"SL locked/trailed (+1.5R Floor): -> {new_sl:.6g}"
                                 )
 
-                    await db.update_trade(t['id'], updates)
+                            if not t.get("is_partial"):
+                                updates["is_partial"] = 1
+                                should_bank_half = True
+
+                        await db.update_trade(t['id'], updates)
+
+                        if should_bank_half:
+                            logger.info(
+                                f"💰 [BANK 50% PROFIT] {symbol} @ {price:.6g} >= 0.438 Target ({t_tp:.6g}). Selling 50%!"
+                            )
+                            await execute_sell(t['id'], 50.0, "half_bank_0438")
+                    else:
+                        await db.update_trade(t['id'], updates)
 
                 except Exception as e:
                     logger.error(f"[WATCHER ERROR] {t['symbol']}: {e}")
@@ -1363,10 +1377,26 @@ async def strategy_loop():
                 now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
                 valid_tickers = []
                 MEGA_CAPS = {'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'}
+                TOKENIZED_STOCKS = {
+                    'SOXSB/USDT', 'SKHYB/USDT', 'NVDAB/USDT', 'MSTRB/USDT', 'SOXLB/USDT',
+                    'ANTB/USDT', 'KORUB/USDT', 'SPCXB/USDT', 'TSLAB/USDT', 'AAPLB/USDT',
+                    'AMZNB/USDT', 'GOOGB/USDT', 'GOOGLB/USDT', 'METAB/USDT', 'MSFTB/USDT',
+                    'COINB/USDT', 'PLTRB/USDT', 'AMDB/USDT', 'QQQB/USDT', 'SPYB/USDT',
+                }
                 for sym, t in tickers.items():
                     stablecoins = ['USDC', 'TUSD', 'FDUSD', 'USD1', 'EUR', 'XUSD', 'RLUSD', 'USDE', 'BUSD', 'PAXG']
                     is_stablecoin = any(s in sym for s in stablecoins)
-                    if sym.endswith('/USDT') and 'UP/' not in sym and 'DOWN/' not in sym and not is_stablecoin and sym not in MEGA_CAPS:
+                    base_sym = sym.split('/')[0]
+                    if (
+                        sym.endswith('/USDT')
+                        and base_sym.isascii()
+                        and base_sym.isalnum()
+                        and 'UP/' not in sym
+                        and 'DOWN/' not in sym
+                        and not is_stablecoin
+                        and sym not in MEGA_CAPS
+                        and sym not in TOKENIZED_STOCKS
+                    ):
                         try:
                             mkt = ex_live.markets.get(sym)
                             if not mkt or not mkt.get('active') or not mkt.get('spot'):
