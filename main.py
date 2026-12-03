@@ -101,10 +101,10 @@ DEFAULT_SLIPPAGE_PCT = float(os.environ.get("DEFAULT_SLIPPAGE_PCT", "0.001"))
 
 MAX_ORDER_USD = float(os.environ.get("MAX_ORDER_USD", "2000.0"))
 
-# [STRATEGY] Capital-First v1 Constants
+# [STRATEGY] Capital-First v1 Constants (Clean Halal Altcoin Fallback — NO Mega-Caps)
 ALLOWED_SYMBOLS = [
-    'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT', 
-    'ADA/USDT', 'AVAX/USDT', 'LINK/USDT', 'NEAR/USDT', 'DOT/USDT'
+    'ADA/USDT', 'AVAX/USDT', 'LINK/USDT', 'NEAR/USDT', 'DOT/USDT',
+    'SUI/USDT', 'ALGO/USDT', 'ATOM/USDT', 'HBAR/USDT', 'LTC/USDT'
 ]
 DAILY_LOSS_LIMIT_R = -4.0
 STRATEGY_DEATH_LIMIT_R = -100.0
@@ -783,18 +783,14 @@ async def execute_buy(symbol, sl_pct, tp_pct, strategy, sl_absolute=None, tp_abs
 
     _, usd = calculate_position_limits(equity, locked, free, len(open_trades), step_tier_base=step_tier_base)
     global market_trend_label
-    size_mult = 1.0
-    if market_trend_label == "Defensive Crash Mode":
-        size_mult *= 0.5
-        usd = round(usd * 0.5, 2)
-        logger.info(f"🛡️ [DEFENSIVE SIZING] Market is in Crash Mode -> Halved Slot Size: ${usd:.2f}")
-
-    # [B6 BLOCKER] 2 consecutive losses -> halve slot size and risk (0.75%)
     consec_losses = int(state.get("consecutive_losses", 0) or 0)
-    if consec_losses >= 2:
-        size_mult *= 0.5
+    # Prevent double-halving (0.25x): apply a single 0.5x defensive reduction if either Crash Mode OR 2+ consecutive losses
+    size_mult = 1.0
+    if market_trend_label == "Defensive Crash Mode" or consec_losses >= 2:
+        size_mult = 0.5
         usd = round(usd * 0.5, 2)
-        logger.info(f"🛡️ [B6 HALF-SIZING] {consec_losses} consecutive losses -> Halved Slot Size: ${usd:.2f}")
+        reason_half = "Defensive Crash Mode" if market_trend_label == "Defensive Crash Mode" else f"{consec_losses} consecutive losses"
+        logger.info(f"🛡️ [HALF-SIZING ACTIVE] {reason_half} -> Halved Slot Size: ${usd:.2f}")
 
     # [RISK GUARD] Hard-cap dollar risk per trade to 1.5% of equity (0.75% when half-sized)
     if sl_pct_calc > 0:
@@ -1068,6 +1064,7 @@ async def execute_sell(trade_id, pct=100.0, reason="manual"):
 # ------------------------
 async def watcher_loop():
     logger.info("Watcher started")
+    last_cleanup_ts = 0.0
     while True:
         try:
             # [HARDENING] Daily Circuit Breaker - REMOVED
@@ -1077,9 +1074,11 @@ async def watcher_loop():
                 await asyncio.sleep(WATCHER_INTERVAL)
                 continue
 
-            # [HARDENING] Watcher Safety Cleanup
+            # [HARDENING] Watcher Safety Cleanup (throttled to every 60s to protect Binance rate limits)
             # If we find a trade open in DB but empty in Wallet, close it.
-            if TRADE_MODE == "live":
+            now_watch_ts = datetime.now().timestamp()
+            if TRADE_MODE == "live" and (now_watch_ts - last_cleanup_ts) >= 60.0:
+                last_cleanup_ts = now_watch_ts
                 try:
                     bal = await ex_live.fetch_balance()
                     total = bal.get('total', {})
@@ -1107,15 +1106,16 @@ async def watcher_loop():
                     if not current_trade_check or current_trade_check['status'] != 'open':
                         continue
 
-                    # [HARDENING] Max Hold Time Enforcement
+                    # [HARDENING] Max Hold Time Enforcement (NEVER kill an active winning trailing runner!)
                     try:
-                        start_str = t['time'].replace('Z', '+00:00')
-                        start_time = datetime.fromisoformat(start_str)
-                        duration_sec = (datetime.now(timezone.utc) - start_time).total_seconds()
-                        if duration_sec > MAX_HOLD_SECONDS:
-                            logger.info(f"⏳ [TIME EXIT] {symbol} held for {int(duration_sec)}s. Closing.")
-                            await execute_sell(t['id'], 100, "time_exit")
-                            continue
+                        if not t.get("trail_active"):
+                            start_str = t['time'].replace('Z', '+00:00')
+                            start_time = datetime.fromisoformat(start_str)
+                            duration_sec = (datetime.now(timezone.utc) - start_time).total_seconds()
+                            if duration_sec > MAX_HOLD_SECONDS:
+                                logger.info(f"⏳ [TIME EXIT] {symbol} held for {int(duration_sec)}s without hitting Target 1. Closing.")
+                                await execute_sell(t['id'], 100, "time_exit")
+                                continue
                     except: pass
 
                     ticker = await safe_fetch_ticker(symbol)
@@ -1188,8 +1188,6 @@ async def watcher_loop():
 
                 except Exception as e:
                     logger.error(f"[WATCHER ERROR] {t['symbol']}: {e}")
-            
-            await asyncio.sleep(WATCHER_INTERVAL)
 
         except Exception as e:
             logger.exception("Watcher error")
@@ -1516,9 +1514,9 @@ async def strategy_loop():
             # ---------------------------------------------------------
             # MARKET INTELLIGENCE (BTC Directional Gate Active)
             # ---------------------------------------------------------
-            if market_trend_label != "Defensive Crash Mode":
+            if market_trend_label not in ("Defensive Crash Mode", "B6 Cooldown Pause"):
                 market_trend_label = "Bullish" if market_trend_score >= 80 else "Neutral"
-            btc_regime = "bearish" if market_trend_label == "Defensive Crash Mode" else "bullish"
+            btc_regime = "bearish" if market_trend_label in ("Defensive Crash Mode", "B6 Cooldown Pause") else "bullish"
             
             # Context Object for passing BTC data
             scan_context = {"btc_pct": btc_pct}
