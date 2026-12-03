@@ -482,6 +482,13 @@ async def can_place_trade(symbol, usd, strategy, equity, locked, free):
     if datetime.now().timestamp() < pause_until_ts:
         return False, "api_stability_pause"
 
+    # [B6 BLOCKER] Losing-Streak (24h) / BTC Flash-Crash (12h) Cooldown Pause
+    blocker_until = float(state.get("blocker_pause_until_ts", 0.0) or 0.0)
+    now_ts = datetime.now().timestamp()
+    if now_ts < blocker_until:
+        rem_mins = int((blocker_until - now_ts) / 60)
+        return False, f"b6_blocker_pause_{rem_mins}m"
+
     if state.get("kill_switch"): return False, "kill_switch"
 
     if usd > MAX_ORDER_USD: return False, "order_too_large"
@@ -562,15 +569,34 @@ async def register_pnl_to_global(pnl):
     total = safe(state.get("total_realized_pnl", 0.0) + pnl)
     await db.set_state_key("total_realized_pnl", total)
 
-async def register_trade_close(pnl_unused, symbol):
-    """Side effects of a full trade closure (cooldowns, etc.)"""
+async def register_trade_close(trade_pnl, symbol):
+    """Side effects of a full trade closure (cooldowns + B6 consecutive-loss circuit breaker)"""
     state = await get_app_state()
+    now_ts = datetime.now().timestamp()
     
     # [QUANT] Set 1-Hour Cooldown
     cooldowns = state.get("exit_cooldowns", {})
     # Expire in 1 hour
-    cooldowns[symbol] = datetime.now().timestamp() + (1 * 3600)
+    cooldowns[symbol] = now_ts + (1 * 3600)
     await db.set_state_key("exit_cooldowns", cooldowns)
+
+    # [B6 BLOCKER] Track consecutive losses: 2 losses -> half risk, 3 losses -> 24h pause
+    consec = int(state.get("consecutive_losses", 0) or 0)
+    if trade_pnl < 0:
+        consec += 1
+        if consec >= 3:
+            existing_pause = float(state.get("blocker_pause_until_ts", 0.0) or 0.0)
+            new_pause = max(existing_pause, now_ts + (24 * 3600))
+            await db.set_state_key("blocker_pause_until_ts", new_pause)
+            await db.set_state_key("consecutive_losses", 0)
+            logger.warning(f"🛑 [B6 STREAK BREAKER] 3 consecutive losses ({symbol}: ${trade_pnl:.2f}) -> Pausing new buys for 24h!")
+        else:
+            await db.set_state_key("consecutive_losses", consec)
+            logger.info(f"⚠️ [B6 STREAK] Consecutive losses: {consec}/3 ({'Half-sizing next trade' if consec == 2 else 'Monitoring'})")
+    elif trade_pnl > 0:
+        if consec > 0:
+            await db.set_state_key("consecutive_losses", 0)
+            logger.info(f"✅ [B6 STREAK RESET] Win on {symbol} (${trade_pnl:+.2f}) -> Consecutive losses reset to 0")
 
     # Note: PnL is now handled in real-time by register_pnl_to_global in execute_sell
 
@@ -757,13 +783,22 @@ async def execute_buy(symbol, sl_pct, tp_pct, strategy, sl_absolute=None, tp_abs
 
     _, usd = calculate_position_limits(equity, locked, free, len(open_trades), step_tier_base=step_tier_base)
     global market_trend_label
+    size_mult = 1.0
     if market_trend_label == "Defensive Crash Mode":
+        size_mult *= 0.5
         usd = round(usd * 0.5, 2)
         logger.info(f"🛡️ [DEFENSIVE SIZING] Market is in Crash Mode -> Halved Slot Size: ${usd:.2f}")
 
-    # [RISK GUARD] Hard-cap dollar risk per trade to 1.5% of equity (min $8 floor for small accounts)
+    # [B6 BLOCKER] 2 consecutive losses -> halve slot size and risk (0.75%)
+    consec_losses = int(state.get("consecutive_losses", 0) or 0)
+    if consec_losses >= 2:
+        size_mult *= 0.5
+        usd = round(usd * 0.5, 2)
+        logger.info(f"🛡️ [B6 HALF-SIZING] {consec_losses} consecutive losses -> Halved Slot Size: ${usd:.2f}")
+
+    # [RISK GUARD] Hard-cap dollar risk per trade to 1.5% of equity (0.75% when half-sized)
     if sl_pct_calc > 0:
-        max_risk_usd = max(8.0, equity * 0.015)
+        max_risk_usd = max(5.0, equity * 0.015 * size_mult)
         risk_capped_usd = round(max_risk_usd / (sl_pct_calc / 100.0), 2)
         if usd > risk_capped_usd:
             logger.info(
@@ -1010,8 +1045,8 @@ async def execute_sell(trade_id, pct=100.0, reason="manual"):
                 "fees_usd": safe(trade['fees_usd'] + fees),
                 "exit_time": datetime.now(timezone.utc).isoformat()
             })
-            await register_trade_close(0.0, trade['symbol'])
-            logger.info(f"💰 [TRADE CLOSED] {trade['symbol']} | PnL: {pnl:.4f} | Reason: {reason}")
+            await register_trade_close(total_trade_pnl, trade['symbol'])
+            logger.info(f"💰 [TRADE CLOSED] {trade['symbol']} | PnL: {total_trade_pnl:.4f} | Reason: {reason}")
             try:
                 await AgentGate.reflect_on_closed_trade(trade, exec_price, total_trade_pnl, reason, db)
             except Exception as ref_err:
@@ -1343,9 +1378,27 @@ async def strategy_loop():
                 last_t = pd.to_datetime(btc_ohlcv_1h[-1][0], unit='ms')
                 logger.debug(f"[BTC DATA] Count: {len(btc_ohlcv_1h)}, Start: {first_t}, End: {last_t}")
 
+                # [B6 BLOCKER] BTC Flash-Crash Fuse: Pause new buys for 12h if BTC drops >= -3% (4h) or >= -5% (24h)
+                btc_4h_pct = ((float(btc_ohlcv_1h[-1][4]) - float(btc_ohlcv_1h[-5][4])) / float(btc_ohlcv_1h[-5][4])) * 100.0 if len(btc_ohlcv_1h) >= 5 else 0.0
+                btc_24h_pct = ((float(btc_ohlcv_1h[-1][4]) - float(btc_ohlcv_1h[-25][4])) / float(btc_ohlcv_1h[-25][4])) * 100.0 if len(btc_ohlcv_1h) >= 25 else 0.0
+                now_ts_gate = datetime.now().timestamp()
+                if btc_4h_pct <= -3.0 or btc_24h_pct <= -5.0:
+                    st_gate = await get_app_state()
+                    ex_pause = float(st_gate.get("blocker_pause_until_ts", 0.0) or 0.0)
+                    new_pause = max(ex_pause, now_ts_gate + (12 * 3600))
+                    await db.set_state_key("blocker_pause_until_ts", new_pause)
+                    logger.warning(f"🚨 [B6 FLASH-CRASH FUSE] BTC 4H={btc_4h_pct:+.2f}%, 24H={btc_24h_pct:+.2f}% -> Pausing new buys for 12h!")
+
                 # Gate Logic for Multi-Bucket Momentum:
-                # If BTC is in deep crash (1H RSI < 30), adapt to Defensive Crash Mode (Half-sizing $200) instead of shutting down
-                if btc_ana.get('rsi', 50) < 30:
+                # If BTC is in deep crash (1H RSI < 30), adapt to Defensive Crash Mode (Half-sizing) instead of shutting down
+                st_gate_chk = await get_app_state()
+                b6_until = float(st_gate_chk.get("blocker_pause_until_ts", 0.0) or 0.0)
+                if now_ts_gate < b6_until:
+                     rem_m = int((b6_until - now_ts_gate) / 60)
+                     market_trend_score = 20
+                     market_trend_label = "B6 Cooldown Pause"
+                     last_btc_gate_debug = f"B6 Blocker Active ({rem_m}m remaining | BTC 4H {btc_4h_pct:+.2f}%, 24H {btc_24h_pct:+.2f}%)"
+                elif btc_ana.get('rsi', 50) < 30:
                      market_trend_score = 40
                      market_trend_label = "Defensive Crash Mode"
                      last_btc_gate_debug = f"Defensive Crash Mode (BTC RSI {btc_ana.get('rsi', 0):.1f} < 30 | Half-Sizing Active)"
@@ -1353,7 +1406,7 @@ async def strategy_loop():
                 else:
                      market_trend_score = 100 if (btc_ana['close_gt_ema200'] and btc_ana['ema50_gt_ema200']) else 65
                      market_trend_label = "Bullish" if market_trend_score == 100 else "Neutral"
-                     last_btc_gate_debug = f"BTC Gate OK (RSI {btc_ana.get('rsi', 0):.1f})"
+                     last_btc_gate_debug = f"BTC Gate OK (RSI {btc_ana.get('rsi', 0):.1f} | 4H {btc_4h_pct:+.2f}% | B6 Ready)"
                 
                 btc_pct = btc_ana['pct_change']
 
@@ -1382,6 +1435,23 @@ async def strategy_loop():
                     'ANTB/USDT', 'KORUB/USDT', 'SPCXB/USDT', 'TSLAB/USDT', 'AAPLB/USDT',
                     'AMZNB/USDT', 'GOOGB/USDT', 'GOOGLB/USDT', 'METAB/USDT', 'MSFTB/USDT',
                     'COINB/USDT', 'PLTRB/USDT', 'AMDB/USDT', 'QQQB/USDT', 'SPYB/USDT',
+                    'SNXXB/USDT', 'SNDKB/USDT', 'INTCB/USDT', 'NBISB/USDT',
+                }
+                # [100% HALAL SHARIAH SCREEN] Exclude Interest/Riba Lending & Derivatives DeFi, Gambling, and Meme Tokens
+                SHARIAH_EXCLUDED_BASES = {
+                    'AAVE', 'COMP', 'MKR', 'SKY', 'EUL', 'LISTA', 'ENA', 'USUAL', 'PENDLE',
+                    'GMX', 'DYDX', 'SNX', 'XVS', 'RDNT', 'MORPHO', 'CRV', 'LDO', 'CVX',
+                    'CAKE', 'SUSHI', 'UNI', 'PERP', 'GNS', 'YFI', 'CREAM', 'ALPACA', 'BIFI',
+                    'SPELL', 'FXS', 'LQTY', 'KAVA', 'JST', 'SUN', 'BAL', 'BNT', '1INCH',
+                    'JUP', 'RAY', 'ORCA', 'DRIFT', 'KNC', 'ZRX', 'RUNE', 'AERO', 'THE',
+                    'ETHFI', 'REZ', 'EIGEN', 'BB', 'OMNI', 'HYPER', 'RESOLV', 'KMNO', 'SYRUP',
+                    'FUN', 'WIN', 'RLB', 'BET', 'CHZ',
+                    'DOGE', 'SHIB', 'PEPE', 'FLOKI', 'BONK', 'WIF', 'TRUMP', 'MELANIA',
+                    'MEME', 'PNUT', 'NEIRO', 'BOME', 'TURBO', 'PEOPLE', '1000SATS', '1000CAT',
+                    '1000CHEEMS', '1000PEPE', '1000FLOKI', '1000BONK', '1000SHIB', 'BABYDOGE',
+                    '1MBABYDOGE', 'DOGS', 'HMSTR', 'CATI', 'NOT', 'ACT', 'MOODENG', 'FARTCOIN',
+                    'PENGU', 'ANIME', 'TST', 'BROCCOLI714', 'MUBARAK', 'TUT', 'BANANA',
+                    'WLD', 'WLFI', 'MARSCOIN', 'POPCAT', 'MEW', 'BRETT', 'SPX', 'GIGGLE',
                 }
                 for sym, t in tickers.items():
                     stablecoins = ['USDC', 'TUSD', 'FDUSD', 'USD1', 'EUR', 'XUSD', 'RLUSD', 'USDE', 'BUSD', 'PAXG']
@@ -1396,6 +1466,7 @@ async def strategy_loop():
                         and not is_stablecoin
                         and sym not in MEGA_CAPS
                         and sym not in TOKENIZED_STOCKS
+                        and base_sym not in SHARIAH_EXCLUDED_BASES
                     ):
                         try:
                             mkt = ex_live.markets.get(sym)
